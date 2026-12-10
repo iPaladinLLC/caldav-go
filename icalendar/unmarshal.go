@@ -41,6 +41,7 @@ func tokenizeSlice(slice []string, name ...string) (*token, error) {
 
 	tok.properties = make(map[properties.PropertyName][]*properties.Property, 0)
 	tok.components = make(map[string][]*token, 0)
+	groupHeads := make(map[string]*properties.Property)
 
 	for i := 0; i < size; i++ {
 
@@ -55,17 +56,17 @@ func tokenizeSlice(slice []string, name ...string) (*token, error) {
 		}
 		prop := properties.UnmarshalProperty(line)
 
-		// If we have following property it is actually parameter
+		// A grouped property (item1.X-ABLabel) is a parameter of the first
+		// property of its group. Only that one gets it: adding it to every
+		// earlier member makes memory grow with the square of the group size.
 		if prop.Prefix != "" {
-			for _, propList := range tok.properties {
-				for _, aa := range propList {
-					if aa.Prefix == prop.Prefix {
-						aa.Params = append(aa.Params, properties.Param{
-							Name:  properties.ParameterName(prop.Name),
-							Value: prop.Value,
-						})
-					}
-				}
+			if head, ok := groupHeads[prop.Prefix]; ok {
+				head.Params = append(head.Params, properties.Param{
+					Name:  properties.ParameterName(prop.Name),
+					Value: prop.Value,
+				})
+			} else {
+				groupHeads[prop.Prefix] = prop
 			}
 		}
 
