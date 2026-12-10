@@ -21,20 +21,54 @@ type token struct {
 	properties map[properties.PropertyName][]*properties.Property
 }
 
+// Real data nests three levels (VCALENDAR > VTIMEZONE > STANDARD). Each level
+// reads its lines again, so an unbounded depth makes the cost quadratic.
+const maxComponentDepth = 8
+
 func tokenize(encoded string) (*token, error) {
 	if encoded = strings.TrimSpace(encoded); encoded == "" {
 		return nil, utils.NewError(tokenize, "no content to tokenize", encoded, nil)
 	}
-	return tokenizeSlice(splitter.Split(encoded, -1))
+	return tokenizeSlice(splitter.Split(encoded, -1), "", 0)
 }
 
-func tokenizeSlice(slice []string, name ...string) (*token, error) {
+// lineFinder finds the next line equal to a given text in one pass over the
+// slice, where a forward scan per BEGIN line is quadratic.
+type lineFinder struct {
+	positions map[string][]int
+}
+
+func newLineFinder(slice []string) *lineFinder {
+	positions := make(map[string][]int)
+	for i, line := range slice {
+		positions[line] = append(positions[line], i)
+	}
+	return &lineFinder{positions: positions}
+}
+
+// next returns the first position after `after` that holds `line`, or -1.
+// Successive calls must not decrease `after`.
+func (f *lineFinder) next(line string, after int) int {
+	found := f.positions[line]
+	for len(found) > 0 && found[0] <= after {
+		found = found[1:]
+	}
+	f.positions[line] = found
+	if len(found) == 0 {
+		return -1
+	}
+	return found[0]
+}
+
+func tokenizeSlice(slice []string, name string, depth int) (*token, error) {
 
 	tok := new(token)
 	size := len(slice)
 
-	if len(name) > 0 {
-		tok.name = name[0]
+	if depth > maxComponentDepth {
+		return nil, utils.NewError(tokenizeSlice, "components nested too deeply", slice, nil)
+	} else if depth > 0 {
+		tok.name = name
 	} else if size <= 0 {
 		return nil, utils.NewError(tokenizeSlice, "token has no content", slice, nil)
 	}
@@ -42,6 +76,7 @@ func tokenizeSlice(slice []string, name ...string) (*token, error) {
 	tok.properties = make(map[properties.PropertyName][]*properties.Property, 0)
 	tok.components = make(map[string][]*token, 0)
 	groupHeads := make(map[string]*properties.Property)
+	var ends *lineFinder
 
 	for i := 0; i < size; i++ {
 
@@ -50,9 +85,13 @@ func tokenizeSlice(slice []string, name ...string) (*token, error) {
 		// "a long line can be split between any two characters by inserting a CRLF immediately followed by a single
 		// linear white space character"
 		line := slice[i]
-		for ; i < size-1 && strings.HasPrefix(slice[i+1], " "); i++ {
-			next := slice[i+1]
-			line += next[1:len(next)]
+		if i < size-1 && strings.HasPrefix(slice[i+1], " ") {
+			var unfolded strings.Builder
+			unfolded.WriteString(line)
+			for ; i < size-1 && strings.HasPrefix(slice[i+1], " "); i++ {
+				unfolded.WriteString(slice[i+1][1:])
+			}
+			line = unfolded.String()
 		}
 		prop := properties.UnmarshalProperty(line)
 
@@ -71,18 +110,17 @@ func tokenizeSlice(slice []string, name ...string) (*token, error) {
 		}
 
 		if prop.Name.Equals("begin") {
-			for j := i; j < size; j++ {
-				end := strings.Replace(line, "BEGIN", "END", 1)
-				if slice[j] == end {
-					if component, err := tokenizeSlice(slice[i+1:j], prop.Value); err != nil {
-						msg := fmt.Sprintf("unable to tokenize %s component", prop.Value)
-						return nil, utils.NewError(tokenizeSlice, msg, slice, err)
-					} else {
-						existing, _ := tok.components[prop.Value]
-						tok.components[prop.Value] = append(existing, component)
-						i = j
-						break
-					}
+			if ends == nil {
+				ends = newLineFinder(slice)
+			}
+			if j := ends.next(strings.Replace(line, "BEGIN", "END", 1), i); j >= 0 {
+				if component, err := tokenizeSlice(slice[i+1:j], prop.Value, depth+1); err != nil {
+					msg := fmt.Sprintf("unable to tokenize %s component", prop.Value)
+					return nil, utils.NewError(tokenizeSlice, msg, slice, err)
+				} else {
+					existing, _ := tok.components[prop.Value]
+					tok.components[prop.Value] = append(existing, component)
+					i = j
 				}
 			}
 		} else if existing, ok := tok.properties[prop.Name]; ok {
